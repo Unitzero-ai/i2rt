@@ -154,6 +154,10 @@ def get_yam_robot(
     set_realtime_and_pin_callback: Optional[Callable[[int], None]] = None,
     enable_auto_recovery: bool = False,
     use_coulomb_friction: bool = False,
+    ki: Optional[np.ndarray] = None,
+    integral_ramp: Optional[np.ndarray] = None,
+    integral_limit: Optional[np.ndarray] = None,
+    integral_deadband: Optional[np.ndarray] = None,
 ) -> "Robot":
     """Create a YAM-family robot (real or sim).
 
@@ -176,6 +180,14 @@ def get_yam_robot(
         use_coulomb_friction: If True, add the per-joint Coulomb friction feedforward (from the arm
             config) during gravity compensation. Defaults to False. Only affects real hardware; ignored
             in sim mode (SimRobot has no friction feedforward).
+        ki: Per-joint array (6 elements, arm joints only): the integral gain (Nm/(rad s)) of each
+            joint's position loop, run in the control loop beside the motors' kp and kd. None, the
+            default, or 0 for a joint: no integral. Only affects real hardware.
+        integral_ramp: Per-joint array (6 elements): the least rate (Nm/s) at which a joint's
+            integral torque grows while the joint stands still off its command. None or 0: none.
+        integral_limit: Per-joint array (6 elements): the most (Nm) of a joint's integral torque.
+        integral_deadband: Per-joint array (6 elements): the position error (rad) under which a
+            joint's integral torque stays as it is.
     """
     # --- Gripper-only path (no arm) -------------------------------------------
     if arm_type == ArmType.NO_ARM:
@@ -291,6 +303,15 @@ def get_yam_robot(
     motor_chain.start_thread()
     logging.info(f"YAM initial motor_states: {motor_chain.read_states()}")
 
+    def per_motor(values: Optional[np.ndarray], name: str) -> Optional[np.ndarray]:
+        """An arm joints' array for every motor of the chain: the gripper's and the handle's get 0."""
+        if values is None:
+            return None
+        out = np.array(values, dtype=float)
+        if len(out) != n_arm_joints:
+            raise ValueError(f"{name}: {n_arm_joints} values, one per arm joint, got {values}")
+        return np.append(out, np.zeros(len(motor_chain) - n_arm_joints))
+
     get_robot = partial(
         MotorChainRobot,
         motor_chain=motor_chain,
@@ -303,6 +324,10 @@ def get_yam_robot(
         grav_comp_kd=grav_comp_kd,
         coulomb_friction=coulomb_friction,
         use_coulomb_friction=use_coulomb_friction,
+        ki=per_motor(ki, "ki"),
+        integral_ramp=per_motor(integral_ramp, "integral_ramp"),
+        integral_limit=per_motor(integral_limit, "integral_limit"),
+        integral_deadband=per_motor(integral_deadband, "integral_deadband"),
         zero_gravity_mode=zero_gravity_mode,
         joint_state_saver_factory=joint_state_saver_factory,
         set_realtime_and_pin_callback=set_realtime_and_pin_callback,

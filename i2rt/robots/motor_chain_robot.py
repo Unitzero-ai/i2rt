@@ -79,6 +79,15 @@ class MotorChainRobot(Robot):
             np.ndarray
         ] = None,  # per-joint Coulomb friction (Nm); applied as coulomb_friction * sign(q_dot)
         use_coulomb_friction: bool = False,  # if True, add the Coulomb friction feedforward in the grav-comp loop
+        ki: Optional[np.ndarray] = None,  # per-joint integral gain (Nm/(rad s)) of the position loop; None or 0: none
+        integral_ramp: Optional[
+            np.ndarray
+        ] = None,  # per-joint least rate (Nm/s) of a standing joint's integral torque
+        integral_limit: Optional[np.ndarray] = None,  # per-joint most (Nm) of the integral torque
+        integral_deadband: Optional[np.ndarray] = None,  # per-joint position error (rad) the integral holds under
+        integral_wait: float = 0.07,  # how long (s) a position command must have stood before its error integrates
+        integral_still: float = 0.0009,  # how far (rad) a joint may move and still count as standing
+        integral_still_time: float = 0.05,  # how long (s) a joint must have stayed that close to count as standing
         joint_limits: Optional[np.ndarray] = None,  # if provided, override the mujoco xml joint limits
         gripper_limits: Optional[np.ndarray] = None,  # [closed, open]
         limit_gripper_force: float = -1,  # whether to limit the gripper effort when it is blocked. -1 means no limit.
@@ -203,6 +212,43 @@ class MotorChainRobot(Robot):
         assert len(self._coulomb_friction) == len(motor_chain), (
             f"coulomb_friction length {len(self._coulomb_friction)} != motor_chain length {len(motor_chain)}"
         )
+
+        # The integral torque of the joints' position loops. The motors run kp and kd alone, so a
+        # joint rests where kp times its error balances its friction and whatever the gravity
+        # model leaves out. With ki or integral_ramp, the control loop adds an integral of the
+        # joint's position error to the torque it sends. It grows toward the command by ki times
+        # the error a second, and by no less than integral_ramp while the joint stands still
+        # (within integral_still of where it stood for integral_still_time): a joint held by
+        # friction lets go only once the torque has crossed the friction's band, which a small
+        # error times ki takes long to do, and the ramp stops the moment the joint moves. It
+        # grows only while the joint's position command has stood where it is for integral_wait
+        # and the error is over the joint's integral_deadband, and never past integral_limit. So
+        # it closes the error a standing command is left with, not the lag of a joint behind a
+        # command that moves; inside the deadband it holds, which keeps a joint with friction
+        # from hunting; and a joint out of position control (kp 0) has none. ki shortens the
+        # loop's damping where the links past the joint are heavy (the loop's poles are the roots
+        # of J s^3 + kd s^2 + kp s + ki, J the inertia about the joint), so a joint near the base
+        # takes a small ki or none and the ramp.
+        n = len(motor_chain)
+
+        def per_joint(values: Optional[np.ndarray], name: str) -> np.ndarray:
+            out = np.zeros(n) if values is None else np.array(values, dtype=float)
+            assert len(out) == n and (out >= 0).all(), f"{name}: {n} values of 0 or more, got {values}"
+            return out
+
+        self._ki = per_joint(ki, "ki")
+        self._integral_ramp = per_joint(integral_ramp, "integral_ramp")
+        self._integral_limit = per_joint(integral_limit, "integral_limit")
+        self._integral_deadband = per_joint(integral_deadband, "integral_deadband")
+        self._integral_wait = float(integral_wait)
+        self._integral_still = float(integral_still)
+        self._integral_still_time = float(integral_still_time)
+        self._integral = np.zeros(n)
+        self._integral_cmd_pos = np.zeros(n)
+        self._integral_cmd_since = np.zeros(n)
+        self._integral_still_pos = np.full(n, np.inf)  # where each joint stood when it last moved
+        self._integral_still_since = np.zeros(n)
+        self._integral_time = time.monotonic()
 
         self._joint_limits: Optional[np.ndarray] = None
         if xml_path is not None:
@@ -363,7 +409,8 @@ class MotorChainRobot(Robot):
             friction_comp = (
                 self._coulomb_friction * np.sign(self._joint_state.vel) if self.use_coulomb_friction else 0.0
             )
-            motor_torques = joint_commands.torques + g * self.gravity_comp_factor + friction_comp
+            integral = self._update_integral(joint_commands)
+            motor_torques = joint_commands.torques + g * self.gravity_comp_factor + friction_comp + integral
             motor_torques = np.clip(motor_torques, -self._clip_motor_torque, self._clip_motor_torque)
             self._last_motor_torques = motor_torques.copy()
 
@@ -394,6 +441,37 @@ class MotorChainRobot(Robot):
                 )
                 self._last_gripper_command_qpos = joint_commands.pos[self._gripper_index]
             self._update_joint_state(motor_torques, joint_commands)
+
+    def _update_integral(self, joint_commands: "JointCommands") -> np.ndarray:
+        """One control cycle of the joints' integral torque (Nm), as it stands after it."""
+        now = time.monotonic()
+        dt = min(now - self._integral_time, 0.02)  # a stalled loop integrates no more than 20 ms of it
+        self._integral_time = now
+        if not (self._ki.any() or self._integral_ramp.any()) or self._joint_state is None:
+            return self._integral
+        moved = np.abs(joint_commands.pos - self._integral_cmd_pos) > 1e-9
+        self._integral_cmd_since = np.where(moved, now, self._integral_cmd_since)
+        self._integral_cmd_pos = joint_commands.pos.copy()
+        pos = self.remapper.to_robot_joint_pos_space(self._joint_state.pos)
+        strayed = np.abs(pos - self._integral_still_pos) > self._integral_still
+        self._integral_still_pos = np.where(strayed, pos, self._integral_still_pos)
+        self._integral_still_since = np.where(strayed, now, self._integral_still_since)
+        still = now - self._integral_still_since >= self._integral_still_time
+        active = np.asarray(joint_commands.kp) > 0.0
+        error = joint_commands.pos - pos
+        integrating = (
+            active
+            & (now - self._integral_cmd_since >= self._integral_wait)
+            & (np.abs(error) > self._integral_deadband)
+        )
+        rate = np.maximum(self._ki * np.abs(error), np.where(still, self._integral_ramp, 0.0))
+        grown = self._integral + np.where(integrating, np.sign(error) * rate * dt, 0.0)
+        self._integral = np.where(active, np.clip(grown, -self._integral_limit, self._integral_limit), 0.0)
+        return self._integral
+
+    def get_integral_torques(self) -> np.ndarray:
+        """Return the joints' integral torque (Nm) as the last control cycle left it."""
+        return self._integral.copy()
 
     def _update_joint_state(
         self,

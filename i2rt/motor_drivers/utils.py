@@ -124,6 +124,7 @@ class MotorType:
     DM4310 = "DM4310"
     DM4310V = "DM4310V"
     DM4340 = "DM4340"
+    DM4340P4 = "DM4340P4"
     DM6248 = "DM6248"
     DMH6215 = "DMH6215"
     DMH6215MIT = "DMH6215MIT"
@@ -171,6 +172,18 @@ class MotorType:
                 TORQUE_MIN=-28,
                 # max kp 500
                 # max kd 5
+            )
+        elif motor_type == cls.DM4340P4:
+            # A DM4340 whose PMAX register holds 4 rad: a MIT frame's 16 position bits then span
+            # 8 rad, a count of 0.007 deg where the stock 25 rad gives 0.022. For a joint whose
+            # travel, and its reading at power-on, lie within 4 rad of its zero.
+            return MotorConstants(
+                POSITION_MAX=4.0,
+                POSITION_MIN=-4.0,
+                VELOCITY_MAX=10,
+                VELOCITY_MIN=-10,
+                TORQUE_MAX=28,
+                TORQUE_MIN=-28,
             )
         elif motor_type == cls.DM6248:
             return MotorConstants(
@@ -255,6 +268,7 @@ _GEAR_RATIO: dict[str, float] = {
     MotorType.DM4310: 10.0,  # DM manual
     MotorType.DM4310V: 10.0,  # bench: flow base steering motors 1/3/7, 2026-08-18
     MotorType.DM4340: 40.0,  # DM manual
+    MotorType.DM4340P4: 40.0,  # the same part
     MotorType.DM6248: 48.0,  # bench: big_yam motor 2, 2026-08-18
     MotorType.DM8009: 9.0,  # bench: flow base rail motor 9, 2026-08-14 and again 2026-08-18
     # DM_FLOW_WHEEL is a *role*, not a part number: i2rt/flow_base/README.md says the physical drive

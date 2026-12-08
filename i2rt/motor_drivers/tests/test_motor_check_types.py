@@ -159,6 +159,7 @@ def test_gear_ratios_follow_the_part_number() -> None:
     assert MotorType.get_gear_ratio(MotorType.DM3507) == 7.0
     assert MotorType.get_gear_ratio(MotorType.DM4310) == 10.0
     assert MotorType.get_gear_ratio(MotorType.DM4340) == 40.0
+    assert MotorType.get_gear_ratio(MotorType.DM4340P4) == 40.0
     assert MotorType.get_gear_ratio(MotorType.DM6248) == 48.0
     assert MotorType.get_gear_ratio(MotorType.DM8009) == 9.0
 
@@ -674,6 +675,35 @@ def test_an_arm_chain_opts_into_both_checks(monkeypatch: pytest.MonkeyPatch, gri
     assert seen["check_motor_config"] is True
     assert "loop_critical_motor_ids" not in seen, "an arm names no subset: every motor is in its loop"
     assert "control_mode" not in seen, f"the chain default is MIT: {dm_driver.ControlMode.MIT}"
+
+
+@pytest.mark.parametrize("fine", [False, True])
+def test_fine_position_declares_the_arms_dm4340_drives_at_a_pmax_of_4(
+    monkeypatch: pytest.MonkeyPatch, fine: bool
+) -> None:
+    """A YAM's joints 1 to 3 are its DM4340 drives; the config check then holds their PMAX to 4 rad."""
+    from i2rt.robots import get_robot
+    from i2rt.robots.utils import GripperType
+
+    seen: list[Any] = []
+
+    class _Stop(Exception):
+        pass
+
+    def _capture(*args: Any, **kwargs: Any) -> None:
+        seen.extend([*args, *kwargs.values()])
+        raise _Stop
+
+    monkeypatch.setattr(get_robot, "DMChainCanInterface", _capture)
+    with pytest.raises(_Stop):
+        get_robot.get_yam_robot(
+            arm_type=ArmType.YAM, gripper_type=GripperType.NO_GRIPPER, sim=False, fine_position=fine
+        )
+
+    (motors,) = [v for v in seen if isinstance(v, list) and v and isinstance(v[0], list)]
+    types = [motor_type for _, motor_type in motors]
+    assert types[:3] == [MotorType.DM4340P4 if fine else MotorType.DM4340] * 3
+    assert MotorType.DM4340P4 not in types[3:] and MotorType.DM4340 not in types[3:]
 
 
 def test_a_gripper_only_chain_opts_into_both_checks(monkeypatch: pytest.MonkeyPatch) -> None:

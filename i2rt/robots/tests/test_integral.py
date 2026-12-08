@@ -1,5 +1,6 @@
 """The integral torque of MotorChainRobot's position loops, on a motor chain that stands still."""
 
+import itertools
 from typing import List, Optional
 
 import numpy as np
@@ -180,6 +181,135 @@ def test_a_joint_that_moves_has_no_ramp_until_it_has_stood_still(clock: Clock) -
     assert 0.0 < grown[0] <= ramp[0] * 30 * DT
 
 
+def test_a_settle_error_with_no_pulse_leaves_the_integral_holding_inside_the_deadband(clock: Clock) -> None:
+    settle = np.array([0.0005, 0.0005, 0.0005])
+    robot, chain = make(clock, ki=KI, integral_limit=LIMIT, integral_deadband=DEADBAND, integral_settle=settle)
+    robot.command_joint_pos(np.array([0.003, -0.0004, 0.0]))  # both inside the deadband
+    np.testing.assert_allclose(cycles(robot, chain, clock, 60), 0.0)
+    chain.pos[0] = 0.003 - 0.006  # out of the deadband: the integral works as ever
+    assert cycles(robot, chain, clock, 20)[0] > 0.0
+
+
+def test_inside_the_deadband_the_integral_falls_for_each_rad_the_joint_travels(clock: Clock) -> None:
+    shed = np.array([400.0, 400.0, 0.0])
+    robot, chain = make(clock, ki=KI, integral_limit=LIMIT, integral_deadband=DEADBAND, integral_shed=shed)
+    robot.command_joint_pos(np.array([0.02, 0.02, 0.02]))
+    grown = cycles(robot, chain, clock, 60).copy()
+    chain.pos[:] = 0.005  # on their way, still outside the deadband: nothing comes off
+    assert (cycles(robot, chain, clock, 2) >= grown).all()
+    # the loop reads the joints a cycle after they moved
+    chain.pos[:] = 0.0165  # 0.5 mrad inside the deadband, whose edge is at 0.016
+    before = cycles(robot, chain, clock, 2).copy()
+    chain.pos[:] = 0.0175  # 1 mrad on
+    np.testing.assert_allclose(cycles(robot, chain, clock, 2) - before, [-0.4, -0.4, 0.0], atol=1e-9)
+    chain.pos[:] = 0.017  # and back by half of it
+    np.testing.assert_allclose(cycles(robot, chain, clock, 2) - before, [-0.2, -0.2, 0.0], atol=1e-9)
+    chain.pos[:] = 0.0  # out of the deadband again: only the travel inside it counts
+    left = cycles(robot, chain, clock, 2) - before
+    assert left[2] >= 0.0
+    assert (left[:2] >= 0.2).all(), "the 1 mrad back to the edge is put on again, and the error grows it"
+
+
+def test_a_shed_that_would_take_over_half_the_motors_damping_is_refused(clock: Clock) -> None:
+    most = KD / (2 * mcr.SHED_DELAY)
+    make(clock, ki=KI, integral_limit=LIMIT, integral_deadband=DEADBAND, integral_shed=np.full(N, most))
+    with pytest.raises(AssertionError, match="integral_shed"):
+        make(clock, ki=KI, integral_limit=LIMIT, integral_deadband=DEADBAND, integral_shed=np.full(N, most + 1))
+
+
+SETTLE = np.array([0.0005, 0.0005, 0.0005])
+MOST = np.array([0.8, 0.8, 0.0])
+
+
+def pulsed(clock: Clock) -> tuple[MotorChainRobot, StandingChain]:
+    return make(
+        clock, ki=KI, integral_limit=LIMIT, integral_deadband=DEADBAND, integral_settle=SETTLE, integral_pulse=MOST
+    )
+
+
+def pulses(sent: List[np.ndarray], joint: int, level: float = 0.0) -> List[tuple[int, int, float]]:
+    """The pulses in the torques sent to `joint`, over the torque `level` under them: (first cycle, cycles, height)."""
+    out: List[tuple[int, int, float]] = []
+    for k, row in enumerate(sent):
+        height = row[joint] - level
+        if abs(height) > 1e-9:
+            if out and out[-1][0] + out[-1][1] == k:
+                out[-1] = (out[-1][0], out[-1][1] + 1, out[-1][2])
+            else:
+                out.append((k, 1, float(height)))
+    return out
+
+
+def test_a_joint_off_its_new_command_inside_the_deadband_is_pulsed_toward_it(clock: Clock) -> None:
+    robot, chain = pulsed(clock)
+    robot.command_joint_pos(np.array([0.003, -0.0004, 0.003]))
+    cycles(robot, chain, clock, 60)
+    got = pulses(chain.torques, 0)
+    assert got[0][0] * DT >= 0.07, "not before the command has stood"
+    assert all(n == mcr.PULSE_CYCLES for _, n, _ in got)
+    assert all(b[0] - a[0] >= mcr.PULSE_WATCH - 1 for a, b in itertools.pairwise(got))
+    heights = [h for _, _, h in got]
+    np.testing.assert_allclose(heights[0], MOST[0] / 2, err_msg="the least pulse first")
+    np.testing.assert_allclose(
+        np.diff(heights), MOST[0] / 16, err_msg="a step higher each time the joint has not moved"
+    )
+    assert not pulses(chain.torques, 1), "none within the settle error"
+    assert not pulses(chain.torques, 2), "none on a joint without integral_pulse"
+    assert robot.get_integral_torques()[0] == 0.0, "the integral does not grow inside the deadband"
+
+
+def test_a_pulse_that_moved_the_joint_sets_the_level_of_the_next(clock: Clock) -> None:
+    robot, chain = pulsed(clock)
+    robot.command_joint_pos(np.array([0.003, 0.0, 0.0]))
+    while not pulses(chain.torques, 0):
+        cycles(robot, chain, clock, 1)
+    chain.pos[0] = 0.0003  # the pulse moved the joint a little
+    cycles(robot, chain, clock, 2 * mcr.PULSE_WATCH)
+    first, second = pulses(chain.torques, 0)[:2]
+    total = KP * 0.003 + first[2]  # the torque the first pulse took the joint to
+    np.testing.assert_allclose(second[2], total - MOST[0] / 64 - KP * 0.0027)
+
+
+def test_a_joint_is_pulsed_no_more_than_the_count_for_one_command(clock: Clock) -> None:
+    robot, chain = pulsed(clock)
+    robot.command_joint_pos(np.array([0.003, 0.0, 0.0]))
+    cycles(robot, chain, clock, 3 * mcr.PULSE_COUNT * mcr.PULSE_WATCH)
+    assert robot._pulse_given[0] == mcr.PULSE_COUNT
+    assert robot.get_integral_torques()[0] > 0.0, "a level over the most pulse is one the integral grows toward"
+    assert max(abs(h) for _, _, h in pulses(chain.torques, 0, 0.0)[:8]) <= MOST[0] + 1e-9
+    robot.command_joint_pos(np.array([0.0035, 0.0, 0.0]))
+    cycles(robot, chain, clock, 60)
+    assert 0 < robot._pulse_given[0] < mcr.PULSE_COUNT, "a new command has its own"
+
+
+def test_an_integral_that_holds_near_the_level_gives_way_before_the_pulse(clock: Clock) -> None:
+    robot, chain = pulsed(clock)
+    robot.command_joint_pos(np.array([0.003, 0.0, 0.0]))
+    while not pulses(chain.torques, 0):
+        cycles(robot, chain, clock, 1)
+    chain.pos[0] = 0.0003  # the first pulse moved the joint: its level that way is known
+    cycles(robot, chain, clock, mcr.PULSE_WATCH)
+    robot.command_joint_pos(np.array([0.0203, 0.0, 0.0]))
+    grown = cycles(robot, chain, clock, 60)[0]
+    assert grown > MOST[0]
+    chain.pos[0] = 0.0173  # friction let go and the joint came inside the deadband
+    chain.torques.clear()
+    while not robot._pulse[0]:
+        cycles(robot, chain, clock, 1)
+    left = robot.get_integral_torques()[0]
+    assert 0.0 <= left < grown - MOST[0] / 2
+    np.testing.assert_allclose(
+        robot._pulse[0], MOST[0] / 2, err_msg="the least pulse, on what the integral was left with"
+    )
+    falls = -np.diff([row[0] for row in chain.torques[:-1]])
+    assert (falls <= MOST[0] / 16 + 1e-9).all(), "it gives way a step a cycle"
+
+
+def test_a_settle_error_over_the_deadband_is_refused(clock: Clock) -> None:
+    with pytest.raises(AssertionError):
+        make(clock, ki=KI, integral_limit=LIMIT, integral_deadband=DEADBAND, integral_settle=DEADBAND * 2)
+
+
 @pytest.mark.parametrize("leave", ["zero_torque_mode", "enter_gravity_comp_idle"])
 def test_a_joint_out_of_position_control_has_no_integral_torque(clock: Clock, leave: str) -> None:
     robot, chain = integral(clock)
@@ -199,6 +329,7 @@ def test_a_joint_out_of_position_control_has_no_integral_torque(clock: Clock, le
         {"ki": [1.0, 1.0, 1.0], "integral_deadband": [0.1, 0.1, -0.1]},
         {"integral_ramp": [1.0, 1.0]},
         {"integral_ramp": [1.0, 1.0, -1.0]},
+        {"ki": [1.0, 1.0, 1.0], "integral_shed": [0.1, -0.1, 0.1]},
     ],
 )
 def test_settings_of_the_wrong_length_or_sign_are_refused(clock: Clock, kw: dict) -> None:

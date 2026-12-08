@@ -12,6 +12,7 @@ from i2rt.motor_drivers.dm_driver import (
     PassiveEncoderReader,
     ReceiveMode,
 )
+from i2rt.motor_drivers.utils import MotorType
 from i2rt.robots.motor_chain_robot import MotorChainRobot
 from i2rt.robots.robot import Robot
 from i2rt.robots.utils import (
@@ -158,6 +159,10 @@ def get_yam_robot(
     integral_ramp: Optional[np.ndarray] = None,
     integral_limit: Optional[np.ndarray] = None,
     integral_deadband: Optional[np.ndarray] = None,
+    integral_settle: Optional[np.ndarray] = None,
+    integral_shed: Optional[np.ndarray] = None,
+    integral_pulse: Optional[np.ndarray] = None,
+    fine_position: bool = False,
 ) -> "Robot":
     """Create a YAM-family robot (real or sim).
 
@@ -188,6 +193,17 @@ def get_yam_robot(
         integral_limit: Per-joint array (6 elements): the most (Nm) of a joint's integral torque.
         integral_deadband: Per-joint array (6 elements): the position error (rad) under which a
             joint's integral torque stays as it is.
+        integral_settle: Per-joint array (6 elements): the position error (rad) the pulses of
+            integral_pulse bring a joint within. None: the deadband, so no joint is pulsed.
+        integral_shed: Per-joint array (6 elements): how much (Nm) a joint's integral torque
+            falls for each rad the joint travels inside its deadband, at most the joint's kd over
+            0.012 s. None or 0: none.
+        integral_pulse: Per-joint array (6 elements): the most torque (Nm) of the pulses that
+            step a joint in to a command that stands, inside its deadband, down to
+            integral_settle. None or 0: none.
+        fine_position: The arm's DM4340 drives (a YAM's joints 1 to 3) hold a PMAX of 4 rad, so
+            a position count is 0.007 deg (MotorType.DM4340P4). The driver refuses to start on a
+            drive whose PMAX register holds another value.
     """
     # --- Gripper-only path (no arm) -------------------------------------------
     if arm_type == ArmType.NO_ARM:
@@ -219,6 +235,8 @@ def get_yam_robot(
 
     # Build mutable lists from the frozen arm config, then extend for gripper.
     motor_list = [[can_id, mtype] for can_id, mtype in hw.motor_list]
+    if fine_position:
+        motor_list = [[i, MotorType.DM4340P4 if t == MotorType.DM4340 else t] for i, t in motor_list]
     directions = list(hw.directions)
     kp = hw.kp.copy()
     kd = hw.kd.copy()
@@ -328,6 +346,9 @@ def get_yam_robot(
         integral_ramp=per_motor(integral_ramp, "integral_ramp"),
         integral_limit=per_motor(integral_limit, "integral_limit"),
         integral_deadband=per_motor(integral_deadband, "integral_deadband"),
+        integral_settle=per_motor(integral_settle, "integral_settle"),
+        integral_shed=per_motor(integral_shed, "integral_shed"),
+        integral_pulse=per_motor(integral_pulse, "integral_pulse"),
         zero_gravity_mode=zero_gravity_mode,
         joint_state_saver_factory=joint_state_saver_factory,
         set_realtime_and_pin_callback=set_realtime_and_pin_callback,

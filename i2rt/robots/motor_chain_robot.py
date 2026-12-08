@@ -19,6 +19,13 @@ from i2rt.robots.utils import ArmType, GripperForceLimiter, GripperType, JointMa
 from i2rt.utils.mujoco_utils import MuJoCoKDL
 from i2rt.utils.recording import RobotMcapRecorder
 
+# how late (s) a torque that follows a joint's reading acts: a control cycle and a half at 250 Hz
+SHED_DELAY = 0.006
+PULSE_CYCLES = 2  # control cycles a pulse lasts
+PULSE_WATCH = 12  # control cycles from a pulse's start until it is judged
+PULSE_MOVED = 5e-5  # how far (rad) a joint has gone its pulse's way, at the judgement, to count as moved by it
+PULSE_COUNT = 40  # the pulses a joint is given for one command
+
 
 @dataclass
 class JointStates:
@@ -85,6 +92,15 @@ class MotorChainRobot(Robot):
         ] = None,  # per-joint least rate (Nm/s) of a standing joint's integral torque
         integral_limit: Optional[np.ndarray] = None,  # per-joint most (Nm) of the integral torque
         integral_deadband: Optional[np.ndarray] = None,  # per-joint position error (rad) the integral holds under
+        integral_settle: Optional[
+            np.ndarray
+        ] = None,  # per-joint error (rad) the pulses bring a joint within, inside its deadband; None: the deadband
+        integral_shed: Optional[
+            np.ndarray
+        ] = None,  # per-joint: the integral torque falls by this per rad the joint travels inside its deadband (Nm/rad)
+        integral_pulse: Optional[
+            np.ndarray
+        ] = None,  # per-joint: the most torque (Nm) of the pulses that step a joint in to a new command inside its deadband; None or 0: none
         integral_wait: float = 0.07,  # how long (s) a position command must have stood before its error integrates
         integral_still: float = 0.0009,  # how far (rad) a joint may move and still count as standing
         integral_still_time: float = 0.05,  # how long (s) a joint must have stayed that close to count as standing
@@ -225,8 +241,16 @@ class MotorChainRobot(Robot):
         # and the error is over the joint's integral_deadband, and never past integral_limit. So
         # it closes the error a standing command is left with, not the lag of a joint behind a
         # command that moves; inside the deadband it holds, which keeps a joint with friction
-        # from hunting; and a joint out of position control (kp 0) has none. ki shortens the
-        # loop's damping where the links past the joint are heavy (the loop's poles are the roots
+        # from hunting; and a joint out of position control (kp 0) has none. A joint's friction
+        # lets go in a step, so a deadband narrower than that step makes the joint cross its
+        # command for ever, and a wide one leaves the joint anywhere inside it. The torque that
+        # carries a joint over its friction's edge is more than the joint needs once it moves,
+        # and would carry it past its command, and so would any knock that sets a joint moving
+        # that rests at its friction's edge: with integral_shed the integral torque falls by
+        # that much for each rad the joint travels inside its deadband, either way, so the joint
+        # stops after a small step. With integral_pulse a joint is stepped further in by torque
+        # pulses, down to integral_settle from its command (below). ki shortens the loop's
+        # damping where the links past the joint are heavy (the loop's poles are the roots
         # of J s^3 + kd s^2 + kp s + ki, J the inertia about the joint), so a joint near the base
         # takes a small ki or none and the ramp.
         n = len(motor_chain)
@@ -240,6 +264,51 @@ class MotorChainRobot(Robot):
         self._integral_ramp = per_joint(integral_ramp, "integral_ramp")
         self._integral_limit = per_joint(integral_limit, "integral_limit")
         self._integral_deadband = per_joint(integral_deadband, "integral_deadband")
+        self._integral_settle = (
+            self._integral_deadband.copy()
+            if integral_settle is None
+            else per_joint(integral_settle, "integral_settle")
+        )
+        assert (self._integral_settle <= self._integral_deadband).all(), (
+            f"integral_settle: at most integral_deadband {self._integral_deadband}, got {integral_settle}"
+        )
+        self._integral_shed = per_joint(integral_shed, "integral_shed")
+        self._integral_new = 1e-4  # how far (rad) a command is from the one last followed to count as new
+        self._integral_followed = np.full(n, np.inf)  # the command each joint's pulses last set out for
+        self._integral_last_pos: Optional[np.ndarray] = None
+        # A torque that follows the joint's reading acts a control cycle and a half late, which
+        # takes integral_shed times that delay off the joint's damping: past the motor's kd the
+        # joint would ring, so half of the kd is the most it may take.
+        most = np.asarray(self._kd, dtype=float) / (2 * SHED_DELAY)
+        assert (self._integral_shed <= most + 1e-9).all(), (
+            f"integral_shed: at most kd / {2 * SHED_DELAY} s = {np.round(most, 1)} N m/rad, got {integral_shed}"
+        )
+        # A joint with integral_pulse is stepped in to a command that stands, inside the
+        # deadband, while it rests over integral_settle from it: a pulse of PULSE_CYCLES cycles
+        # every PULSE_WATCH, PULSE_COUNT of them for one command at most, that takes the
+        # torque on the joint (kp times the error, the integral and the pulse) to the level its
+        # friction last let go at that way, kept per joint and way and moved by each pulse's
+        # outcome: up a step when the joint did not move, down a quarter step when it did, down
+        # four when it went past its command. A joint's first pulse a way is the least one, on
+        # what the joint stores then. A pulse is at least half integral_pulse, so that the
+        # torque left on the joint when the pulse ends is well under what keeps it moving, and
+        # the joint stops after a small step: an integral that stores more than that gives way
+        # first. A level out of the pulse's reach is one the integral grows toward, so a joint
+        # that something holds stores up to integral_limit against it.
+        self._pulse_most = per_joint(integral_pulse, "integral_pulse")
+        self._pulse_step = self._pulse_most / 16
+        self._pulse_least = self._pulse_most / 2
+        self._pulse_top = (
+            self._integral_limit + np.asarray(self._kp, dtype=float) * self._integral_deadband + self._pulse_most
+        )
+        self._pulse_level = np.full((2, n), np.nan)  # per way (0 down, 1 up) and joint (Nm); nan: not met yet
+        self._pulse_cycle = np.full(n, -1)  # cycles since each joint's pulse started; -1: none to judge
+        self._pulse_torque = np.zeros(n)  # that pulse (Nm, signed)
+        self._pulse_total = np.zeros(n)  # the torque it took the joint to, its way (Nm)
+        self._pulse_from = np.zeros(n)  # where the joint stood when it started (rad)
+        self._pulse_error = np.zeros(n)  # and how far from its command (rad)
+        self._pulse_given = np.zeros(n, dtype=int)  # pulses given for the command each joint follows
+        self._pulse = np.zeros(n)  # this cycle's pulse torques (Nm)
         self._integral_wait = float(integral_wait)
         self._integral_still = float(integral_still)
         self._integral_still_time = float(integral_still_time)
@@ -410,7 +479,9 @@ class MotorChainRobot(Robot):
                 self._coulomb_friction * np.sign(self._joint_state.vel) if self.use_coulomb_friction else 0.0
             )
             integral = self._update_integral(joint_commands)
-            motor_torques = joint_commands.torques + g * self.gravity_comp_factor + friction_comp + integral
+            motor_torques = (
+                joint_commands.torques + g * self.gravity_comp_factor + friction_comp + integral + self._pulse
+            )
             motor_torques = np.clip(motor_torques, -self._clip_motor_torque, self._clip_motor_torque)
             self._last_motor_torques = motor_torques.copy()
 
@@ -449,25 +520,91 @@ class MotorChainRobot(Robot):
         self._integral_time = now
         if not (self._ki.any() or self._integral_ramp.any()) or self._joint_state is None:
             return self._integral
+        pos = self.remapper.to_robot_joint_pos_space(self._joint_state.pos)
         moved = np.abs(joint_commands.pos - self._integral_cmd_pos) > 1e-9
         self._integral_cmd_since = np.where(moved, now, self._integral_cmd_since)
         self._integral_cmd_pos = joint_commands.pos.copy()
-        pos = self.remapper.to_robot_joint_pos_space(self._joint_state.pos)
+        new = np.abs(joint_commands.pos - self._integral_followed) > self._integral_new
+        self._integral_followed = np.where(new, joint_commands.pos, self._integral_followed)
         strayed = np.abs(pos - self._integral_still_pos) > self._integral_still
         self._integral_still_pos = np.where(strayed, pos, self._integral_still_pos)
         self._integral_still_since = np.where(strayed, now, self._integral_still_since)
         still = now - self._integral_still_since >= self._integral_still_time
         active = np.asarray(joint_commands.kp) > 0.0
         error = joint_commands.pos - pos
+        # the joint's travel since the last cycle, as much of it as lies inside its deadband
+        low, high = joint_commands.pos - self._integral_deadband, joint_commands.pos + self._integral_deadband
+        last = pos if self._integral_last_pos is None else self._integral_last_pos
+        travel = np.clip(pos, low, high) - np.clip(last, low, high)
+        self._integral_last_pos = pos.copy()
+        shed = np.clip(self._integral - self._integral_shed * travel, -self._integral_limit, self._integral_limit)
+        self._integral = np.where(active, shed, self._integral)
+        ready = active & (now - self._integral_cmd_since >= self._integral_wait)
+        self._pulse_given = np.where(new, 0, self._pulse_given)
+        self._pulse[:] = 0.0
+        pulsed = self._pulse_most > 0
+        walk = np.zeros(len(pos), dtype=bool)  # joints whose integral grows toward a level out of the pulse's reach
+        for j in np.nonzero(pulsed)[0]:
+            walk[j] = self._update_pulse(j, pos[j], error[j], bool(ready[j] and not new[j]), bool(still[j]))
         integrating = (
             active
             & (now - self._integral_cmd_since >= self._integral_wait)
-            & (np.abs(error) > self._integral_deadband)
+            & ((np.abs(error) > self._integral_deadband) | walk)
         )
         rate = np.maximum(self._ki * np.abs(error), np.where(still, self._integral_ramp, 0.0))
         grown = self._integral + np.where(integrating, np.sign(error) * rate * dt, 0.0)
         self._integral = np.where(active, np.clip(grown, -self._integral_limit, self._integral_limit), 0.0)
         return self._integral
+
+    def _update_pulse(self, j: int, pos: float, error: float, ready: bool, still: bool) -> bool:
+        """One control cycle of joint `j`'s pulses: sets this cycle's pulse torque, and returns
+        whether the integral is to grow toward the command for a level out of the pulse's reach."""
+        step, least, most = self._pulse_step[j], self._pulse_least[j], self._pulse_most[j]
+        if not ready:
+            self._pulse_cycle[j] = -1
+            return False
+        k = self._pulse_cycle[j]
+        if k >= 0:
+            if k < PULSE_CYCLES:
+                self._pulse[j] = self._pulse_torque[j]
+            if k + 1 < PULSE_WATCH:
+                self._pulse_cycle[j] = k + 1
+                return False
+            way = np.sign(self._pulse_torque[j])
+            gain = way * (pos - self._pulse_from[j])
+            if gain <= PULSE_MOVED:
+                level = self._pulse_total[j] + step
+            elif gain > self._pulse_error[j] + self._integral_settle[j]:
+                level = self._pulse_total[j] - 4 * step
+            else:
+                level = self._pulse_total[j] - step / 4
+            self._pulse_level[int(way > 0), j] = np.clip(level, least, self._pulse_top[j])
+            self._pulse_cycle[j] = -1
+        if (
+            not still
+            or abs(error) <= self._integral_settle[j]
+            or abs(error) > self._integral_deadband[j]
+            or self._pulse_given[j] >= PULSE_COUNT
+        ):
+            return False
+        way = np.sign(error)
+        stored = way * (self._kp[j] * error + self._integral[j])
+        if np.isnan(self._pulse_level[int(way > 0), j]):
+            self._pulse_level[int(way > 0), j] = stored + least
+        need = self._pulse_level[int(way > 0), j] - stored
+        if need > most:
+            return True
+        if need < least and way * self._integral[j] > 0:
+            # the integral holds too near the level for a pulse of the least height: it gives way
+            self._integral[j] -= way * min(way * self._integral[j], least - need, step)
+            return False
+        height = float(np.clip(need, least, most))
+        self._pulse_torque[j], self._pulse_total[j] = way * height, stored + height
+        self._pulse_from[j], self._pulse_error[j] = pos, abs(error)
+        self._pulse_given[j] += 1
+        self._pulse[j] = self._pulse_torque[j]
+        self._pulse_cycle[j] = 1
+        return False
 
     def get_integral_torques(self) -> np.ndarray:
         """Return the joints' integral torque (Nm) as the last control cycle left it."""

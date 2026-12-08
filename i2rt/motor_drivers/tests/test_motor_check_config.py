@@ -875,6 +875,7 @@ def test_the_arm_scaling_expectations_are_the_ones_a_survey_will_be_held_to() ->
     P, V, T = DMRegAddr.PMAX, DMRegAddr.VMAX, DMRegAddr.TMAX
     assert mc.scaling_for("DM4310") == {P: 12.5, V: 30.0, T: 10.0}
     assert mc.scaling_for("DM4340") == {P: 12.5, V: 10.0, T: 28.0}
+    assert mc.scaling_for("DM4340P4") == {P: 4.0, V: 10.0, T: 28.0}
     assert mc.scaling_for("DM6248") == {P: 12.5, V: 20.0, T: 120.0}
     assert mc.scaling_for("DM3507") == {P: 12.5, V: 50.0, T: 5.0}
 

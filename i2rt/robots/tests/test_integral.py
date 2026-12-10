@@ -282,6 +282,39 @@ def test_a_joint_is_pulsed_no_more_than_the_count_for_one_command(clock: Clock) 
     assert 0 < robot._pulse_given[0] < mcr.PULSE_COUNT, "a new command has its own"
 
 
+def test_a_joint_that_does_not_come_in_stores_no_more_than_a_part_of_its_pulse(clock: Clock) -> None:
+    robot, chain = pulsed(clock)
+    most = mcr.PULSE_WALK * MOST[0]
+    for k in range(6):  # each a new command, and the joint stays where it is
+        robot.command_joint_pos(np.array([0.003 + 0.0002 * k, 0.0, 0.0]))
+        chain.torques.clear()
+        cycles(robot, chain, clock, 2 * mcr.PULSE_COUNT * mcr.PULSE_WATCH)
+        stored = robot.get_integral_torques()[0]
+        assert stored <= most + KI[0] * 0.004 * DT, "however many commands it is given there"
+    np.testing.assert_allclose(stored, most, atol=KI[0] * 0.004 * DT)
+    heights = [h for _, _, h in pulses(chain.torques, 0, stored)]
+    assert len(heights) == mcr.PULSE_COUNT, "the pulses go on"
+    np.testing.assert_allclose(heights, MOST[0], err_msg="at their most")
+
+
+def test_a_joint_that_has_settled_or_left_its_deadband_stores_anew(clock: Clock) -> None:
+    robot, chain = pulsed(clock)
+    most = mcr.PULSE_WALK * MOST[0]
+    robot.command_joint_pos(np.array([0.003, 0.0, 0.0]))
+    cycles(robot, chain, clock, 2 * mcr.PULSE_COUNT * mcr.PULSE_WATCH)
+    first = robot.get_integral_torques()[0]
+    chain.pos[0] = 0.003  # the joint came in
+    cycles(robot, chain, clock, 2)
+    robot.command_joint_pos(np.array([0.006, 0.0, 0.0]))
+    cycles(robot, chain, clock, 2 * mcr.PULSE_COUNT * mcr.PULSE_WATCH)
+    second = robot.get_integral_torques()[0]
+    np.testing.assert_allclose(second - first, most, atol=KI[0] * 0.004 * DT, err_msg="from what it held settled")
+    robot.command_joint_pos(np.array([0.003 + 2 * DEADBAND[0], 0.0, 0.0]))
+    np.testing.assert_allclose(
+        cycles(robot, chain, clock, 400)[0], LIMIT[0], err_msg="outside the deadband the integral grows to its limit"
+    )
+
+
 def test_an_integral_that_holds_near_the_level_gives_way_before_the_pulse(clock: Clock) -> None:
     robot, chain = pulsed(clock)
     robot.command_joint_pos(np.array([0.003, 0.0, 0.0]))

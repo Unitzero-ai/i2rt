@@ -25,6 +25,7 @@ PULSE_CYCLES = 2  # control cycles a pulse lasts
 PULSE_WATCH = 12  # control cycles from a pulse's start until it is judged
 PULSE_MOVED = 5e-5  # how far (rad) a joint has gone its pulse's way, at the judgement, to count as moved by it
 PULSE_COUNT = 40  # the pulses a joint is given for one command
+PULSE_WALK = 0.5  # of a joint's integral_pulse: how far its integral grows toward a level out of a pulse's reach
 
 
 @dataclass
@@ -276,6 +277,7 @@ class MotorChainRobot(Robot):
         self._integral_new = 1e-4  # how far (rad) a command is from the one last followed to count as new
         self._integral_followed = np.full(n, np.inf)  # the command each joint's pulses last set out for
         self._integral_last_pos: Optional[np.ndarray] = None
+        self._integral_ref = np.zeros(n)  # the integral (Nm) as each joint last had it settled or outside its deadband
         # A torque that follows the joint's reading acts a control cycle and a half late, which
         # takes integral_shed times that delay off the joint's damping: past the motor's kd the
         # joint would ring, so half of the kd is the most it may take.
@@ -293,8 +295,12 @@ class MotorChainRobot(Robot):
         # what the joint stores then. A pulse is at least half integral_pulse, so that the
         # torque left on the joint when the pulse ends is well under what keeps it moving, and
         # the joint stops after a small step: an integral that stores more than that gives way
-        # first. A level out of the pulse's reach is one the integral grows toward, so a joint
-        # that something holds stores up to integral_limit against it.
+        # first. A level out of the pulse's reach is one the integral grows toward, by PULSE_WALK
+        # of integral_pulse at most from what it was when the joint last stood within
+        # integral_settle of its command or outside its deadband; past that the pulses go on
+        # at their most. A free joint stays well inside that, since the integral falls again as
+        # the joint comes in, and a joint that something holds stores no more than that
+        # against it, however many commands it is given there.
         self._pulse_most = per_joint(integral_pulse, "integral_pulse")
         self._pulse_step = self._pulse_most / 16
         self._pulse_least = self._pulse_most / 2
@@ -554,6 +560,8 @@ class MotorChainRobot(Robot):
         rate = np.maximum(self._ki * np.abs(error), np.where(still, self._integral_ramp, 0.0))
         grown = self._integral + np.where(integrating, np.sign(error) * rate * dt, 0.0)
         self._integral = np.where(active, np.clip(grown, -self._integral_limit, self._integral_limit), 0.0)
+        coming = active & (np.abs(error) > self._integral_settle) & (np.abs(error) <= self._integral_deadband)
+        self._integral_ref = np.where(coming, self._integral_ref, self._integral)
         return self._integral
 
     def _update_pulse(self, j: int, pos: float, error: float, ready: bool, still: bool) -> bool:
@@ -593,7 +601,11 @@ class MotorChainRobot(Robot):
             self._pulse_level[int(way > 0), j] = stored + least
         need = self._pulse_level[int(way > 0), j] - stored
         if need > most:
-            return True
+            if way * (self._integral[j] - self._integral_ref[j]) < PULSE_WALK * most:
+                return True
+            # the integral has grown as far as it does for a joint that does not come in
+            self._pulse_level[int(way > 0), j] = stored + most
+            need = most
         if need < least and way * self._integral[j] > 0:
             # the integral holds too near the level for a pulse of the least height: it gives way
             self._integral[j] -= way * min(way * self._integral[j], least - need, step)

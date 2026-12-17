@@ -492,7 +492,9 @@ class DMChainCanInterface(MotorChain):
         self.commands = starting_command
         self.command_lock = threading.RLock()
 
-        self.start_thread_flag = False
+        self._lifecycle_lock = threading.Lock()
+        self._control_thread: Optional[threading.Thread] = None
+        self._closed = False
         if start_thread:
             self.start_thread()
 
@@ -558,12 +560,13 @@ class DMChainCanInterface(MotorChain):
         self.running = True
 
     def start_thread(self) -> None:
-        if self.start_thread_flag:
-            return
-        logging.info("starting separate thread for control loop")
-        thread = threading.Thread(target=self._set_torques_and_update_state)
-        thread.start()
-        self.start_thread_flag = True
+        with self._lifecycle_lock:
+            if self._control_thread is not None or not self.running:
+                return
+            logging.info("starting separate thread for control loop")
+            thread = threading.Thread(target=self._set_torques_and_update_state)
+            thread.start()
+            self._control_thread = thread
         time.sleep(0.1)
         while self.state is None:
             time.sleep(0.1)
@@ -663,11 +666,15 @@ class DMChainCanInterface(MotorChain):
                 return True
 
             for idx in error_indices:
+                if not self.running:
+                    return False
                 motor_id, motor_type = self.motor_list[idx]
                 logging.warning(f"Recovering motor {motor_id} ({motor_type}), attempt {attempt + 1}/{max_retries}")
                 self.motor_interface.clean_error(motor_id)
                 time.sleep(0.003)
                 self.motor_interface.try_receive_message(timeout=0.002)
+                if not self.running:
+                    return False
                 try:
                     self.motor_interface.motor_on(motor_id, motor_type)
                 except Exception as e:
@@ -676,6 +683,8 @@ class DMChainCanInterface(MotorChain):
 
             # Verify recovery by sending commands
             time.sleep(0.01)
+            if not self.running:
+                return False
             try:
                 with self.command_lock:
                     motor_feedback = self._set_commands(self.commands)
@@ -776,8 +785,15 @@ class DMChainCanInterface(MotorChain):
             return self.same_bus_device_states
 
     def close(self) -> None:
-        self.running = False
-        self.motor_interface.close()
+        """Finish any in-flight motor or encoder exchange before closing its CAN socket."""
+        with self._lifecycle_lock:
+            if self._closed:
+                return
+            self.running = False
+            if self._control_thread is not None:
+                self._control_thread.join()
+            self.motor_interface.close()
+            self._closed = True
 
 
 class MultiDMChainCanInterface(MotorChain):
